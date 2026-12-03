@@ -192,6 +192,7 @@ def _replay_decode_rows(batch, live):
     backend = _low_ratio_backend()
     metadata = SimpleNamespace(
         block_tables=torch.zeros((len(live), 1), dtype=torch.int32),
+        actual_seq_lengths_q_pa=torch.arange(len(live) + 1, dtype=torch.int32),
         kernel_metadata={},
     )
     _seed_graph_index_page_tables(backend, bs=len(live), cols=1)
@@ -764,7 +765,10 @@ class TestRatioMetadata(unittest.TestCase):
 class TestGraphBuffers(unittest.TestCase):
     def test_init_allocates_stable_buffers_and_dispatch_tables(self):
         backend = _low_ratio_backend()
-        metadata = SimpleNamespace(block_tables=torch.zeros((4, 2), dtype=torch.int32))
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((4, 2), dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.arange(5, dtype=torch.int32),
+        )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
         backend._init_dsv41_graph_metadata(
@@ -789,7 +793,11 @@ class TestGraphBuffers(unittest.TestCase):
     def test_graph_index_page_table_is_a_shared_graph_buffer_row_slice(self):
         backend = _low_ratio_backend()
         block_tables = torch.tensor([[7, 8]], dtype=torch.int32)
-        metadata = SimpleNamespace(block_tables=block_tables, kernel_metadata={})
+        metadata = SimpleNamespace(
+            block_tables=block_tables,
+            actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            kernel_metadata={},
+        )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
         backend._init_dsv41_graph_metadata(
             metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
@@ -808,6 +816,7 @@ class TestGraphBuffers(unittest.TestCase):
         backend.page_size = 128
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8]], dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -843,7 +852,11 @@ class TestGraphBuffers(unittest.TestCase):
         """
         backend = _low_ratio_backend()
         block_tables = torch.tensor([[7, 8]], dtype=torch.int32)
-        metadata = SimpleNamespace(block_tables=block_tables, kernel_metadata={})
+        metadata = SimpleNamespace(
+            block_tables=block_tables,
+            actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            kernel_metadata={},
+        )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
         backend._init_dsv41_graph_metadata(
             metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
@@ -855,7 +868,11 @@ class TestGraphBuffers(unittest.TestCase):
         backend = _low_ratio_backend()
         backend.page_size = 128
         block_tables = torch.tensor([[7, 8]], dtype=torch.int32)
-        metadata = SimpleNamespace(block_tables=block_tables, kernel_metadata={})
+        metadata = SimpleNamespace(
+            block_tables=block_tables,
+            actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            kernel_metadata={},
+        )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
         backend._init_dsv41_graph_metadata(
             metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
@@ -878,13 +895,15 @@ class TestGraphBuffers(unittest.TestCase):
 
     def test_replay_refresh_writes_into_the_same_buffers(self):
         backend = _low_ratio_backend()
-        metadata = SimpleNamespace(block_tables=torch.zeros((2, 2), dtype=torch.int32))
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
+        )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
         backend._init_dsv41_graph_metadata(
             metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
         )
-        metadata.actual_seq_lengths_q_pa = torch.arange(0, 3, dtype=torch.int32)
         loc_before = metadata.c1_loc
         win_before = metadata.dsv41_win_sparse_indices
 
@@ -937,6 +956,8 @@ class TestGraphBuffers(unittest.TestCase):
                 with self.subTest(bs=bs, width=width):
                     metadata = SimpleNamespace(
                         block_tables=torch.zeros((bs, 2), dtype=torch.int32),
+                        actual_seq_lengths_q_pa=torch.arange(bs + 1, dtype=torch.int32)
+                        * width,
                         kernel_metadata={},
                     )
                     _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -1860,7 +1881,14 @@ class TestKernelMetadataBuilders(unittest.TestCase):
 
     def _backend(self, *, bs=2, tokens_per_req=1):
         backend = _low_ratio_backend()
-        metadata = SimpleNamespace(block_tables=torch.zeros((bs, 2), dtype=torch.int32))
+        metadata = SimpleNamespace(
+            block_tables=torch.zeros((bs, 2), dtype=torch.int32),
+            # The graph path refreshes this from the launch metadata; both builders
+            # read it straight off forward_metadata.
+            actual_seq_lengths_q_pa=(
+                torch.arange(bs + 1, dtype=torch.int32) * tokens_per_req
+            ),
+        )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)
         backend._init_dsv41_graph_metadata(
@@ -1869,11 +1897,6 @@ class TestKernelMetadataBuilders(unittest.TestCase):
             tokens_per_req=tokens_per_req,
             device="cpu",
             num_tokens=bs * tokens_per_req,
-        )
-        # The graph path refreshes this from the launch metadata; both builders
-        # read it straight off forward_metadata.
-        metadata.actual_seq_lengths_q_pa = (
-            torch.arange(bs + 1, dtype=torch.int32) * tokens_per_req
         )
         backend.forward_metadata = metadata
         return backend, metadata
@@ -2257,8 +2280,14 @@ class TestVerifyGraphRefresh(CustomTestCase):
 
     def _graph_metadata(self, backend, bs, tokens_per_req, *, num_tokens=None):
         n_tok = bs * tokens_per_req if num_tokens is None else int(num_tokens)
+        actual_seq_lengths_q_pa = (
+            torch.arange(bs + 1, dtype=torch.int32) * tokens_per_req
+            if num_tokens is None
+            else torch.tensor([0, *([n_tok] * bs)], dtype=torch.int32)
+        )
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)[:bs],
+            actual_seq_lengths_q_pa=actual_seq_lengths_q_pa,
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -2271,7 +2300,6 @@ class TestVerifyGraphRefresh(CustomTestCase):
         )
         # The backend class allocates these shared buffers for every bucket
         # (init_forward_metadata_capture_cuda_graph); mirror that here.
-        metadata.actual_seq_lengths_q_pa = torch.zeros(bs + 1, dtype=torch.int32)
         metadata.actual_seq_lengths_kv = torch.zeros(bs, dtype=torch.int32)
         metadata.dsv41_live_mask_buf = torch.zeros(n_tok, dtype=torch.bool)
         metadata.start_pos = torch.zeros(bs, dtype=torch.int32)

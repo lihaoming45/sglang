@@ -2598,11 +2598,7 @@ class LowRatioCompressAscendBackendMixin:
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
-        cu_seqlens_q = getattr(metadata, "actual_seq_lengths_q_pa", None)
-        if cu_seqlens_q is None:
-            cu_seqlens_q = (
-                torch.arange(bs + 1, dtype=torch.int32, device=device) * tokens_per_req
-            )
+        cu_seqlens_q = metadata.actual_seq_lengths_q_pa
         probe_cmp_lengths = torch.zeros((t, 1), dtype=torch.int32, device=device)
         for ratio in (0, *self._dsv41_low_ratios()):
             attention_type = "win" if ratio == 0 else f"c{ratio}a"
@@ -2822,6 +2818,7 @@ class LowRatioCompressAscendBackendMixin:
             m = min(int(raw_out_loc.numel()), n)
             out_loc[:m] = raw_out_loc[:m]
 
+        # Reuse the per-token live mask refreshed by _refresh_graph_seq_metadata.
         row_live = fm.dsv41_live_mask_buf
         for ratio in self._dsv41_low_ratios():
             keep, pos_values, slot_values = self._dsv41_ratio_row_values(
@@ -3954,10 +3951,10 @@ class DeepseekV4AscendAttnBackend(
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
             if ctx.ragged_layout is not None and ctx.verify_lens is not None:
-                #用设备端 live_seq_lens + verify_lens 得到精确 final_seq_lens 写入 fm.actual_seq_lengths_kv
+                # 用设备端 live_seq_lens + verify_lens 得到精确 final_seq_lens 写入 fm.actual_seq_lengths_kv
                 final_seq_lens = ctx.live_seq_lens + ctx.verify_lens
             else:
-                #保留原始逻辑（保护性措施）
+                # 保留原始逻辑（保护性措施）
                 final_seq_lens = ctx.final_seq_lens_cpu.to(
                     device=ctx.device, dtype=torch.int32
                 )
