@@ -2034,7 +2034,6 @@ class LowRatioCompressAscendBackendMixin:
 
         if n == t:
             return seq_lens > 0
-        mode = getattr(forward_batch, "forward_mode", None)
         if n > 0 and t % n == 0 and mode is not None and mode.is_target_verify():
             # Verify rows repeat each request's window in request-major order.
             w = getattr(getattr(forward_batch, "spec_info", None), "draft_token_num", 0)
@@ -2506,11 +2505,12 @@ class LowRatioCompressAscendBackendMixin:
         bs: int,
         tokens_per_req: int,
         device,
-        num_tokens: Optional[int] = None,
+        num_tokens: int,
+        *,
         forward_batch=None,
     ) -> None:
         """Allocate the aclgraph-persistent low-ratio buffers for one bs bucket."""
-        t = bs * tokens_per_req if num_tokens is None else int(num_tokens)
+        t = int(num_tokens)
 
         for ratio in self._dsv41_low_ratios():
             pad = min(t, t // ratio + bs)
@@ -2821,17 +2821,8 @@ class LowRatioCompressAscendBackendMixin:
         if raw_out_loc.numel() > 0:
             m = min(int(raw_out_loc.numel()), n)
             out_loc[:m] = raw_out_loc[:m]
-        # A3 uses the query mask to exclude TP-padded request rows. Preserve
-        # the upstream A5 live-prefix convention.
 
-        if layout is not None:
-            row_live = fm.dsv41_live_mask_buf
-        else:
-            row_live = (
-                ctx.live_seq_lens[: ctx.bs].to(torch.int64)
-                if is_npu_arch35()
-                else fm.seqused
-            ).repeat_interleave(w)
+        row_live = fm.dsv41_live_mask_buf
         for ratio in self._dsv41_low_ratios():
             keep, pos_values, slot_values = self._dsv41_ratio_row_values(
                 positions, out_loc, ratio, int(self.page_size), row_live=row_live
@@ -3837,7 +3828,14 @@ class DeepseekV4AscendAttnBackend(
                     if ragged_layout is not None:
                         final_seq_lens_cpu = raw_seq_lens_cpu.clone()
                         final_seq_lens_cpu[raw_bs:].zero_()
-                        if explicit_live_cpu is not None:
+                        if (
+                            self._dsv4_has_low_ratio
+                            and explicit_live_cpu is not None
+                            and raw_ragged_layout.verify_lens_cpu is None
+                        ):
+                            verify_lens = _unpadded_device_verify_lens()
+                            effective_verify_lens_cpu = None
+                        elif explicit_live_cpu is not None:
                             effective_verify_lens_cpu = (
                                 final_seq_lens_cpu - live_seq_lens_cpu
                             ).clamp(min=0)
@@ -3955,27 +3953,42 @@ class DeepseekV4AscendAttnBackend(
         attn_seq_lens = ctx.live_seq_lens
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
-            final_seq_lens = ctx.final_seq_lens_cpu.to(
-                device=ctx.device, dtype=torch.int32
-            )
+            if ctx.ragged_layout is not None and ctx.verify_lens is not None:
+                #用设备端 live_seq_lens + verify_lens 得到精确 final_seq_lens 写入 fm.actual_seq_lengths_kv
+                final_seq_lens = ctx.live_seq_lens + ctx.verify_lens
+            else:
+                #保留原始逻辑（保护性措施）
+                final_seq_lens = ctx.final_seq_lens_cpu.to(
+                    device=ctx.device, dtype=torch.int32
+                )
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
+            skip_cpu_mirror = ctx.mirrorless or (
+                self._dsv4_has_low_ratio
+                and ctx.ragged_layout is not None
+                and ctx.effective_verify_lens_cpu is None
             )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+            if not skip_cpu_mirror:
+                # #保留原始逻辑（保护性措施）
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
+            elif self._dsv4_has_low_ratio:
+                fm.seq_lens_cpu_int = None
         else:
             # CPU mirror of the kv buffer written below, so the host metadata op
             # reads it instead of syncing D2H.
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+            if not ctx.mirrorless:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)

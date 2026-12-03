@@ -412,7 +412,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
-        target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        target_is_dsv41 = target_model_type(self.target_worker) in (
+            "deepseek_v41",
+            "deepseek_v41_text",
+        )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
